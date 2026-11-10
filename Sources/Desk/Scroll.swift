@@ -32,6 +32,9 @@ final class Scroll: NSObject {
     /// Marks the events we post, so the tap lets them through.
     private let marker: Int64 = 0x4445_534B
     private let deadZone = 1.0
+    private var seen = 0
+    private var lastTouch: TimeInterval = 0
+    private var fromTouch = false
 
     var running: Bool { tap != nil }
 
@@ -41,7 +44,8 @@ final class Scroll: NSObject {
         if tap != nil { return true }
         // Where Mos listens: after macOS has applied "natural scrolling" to the deltas, so reversing
         // them gives the classic (Windows) direction. At the plain session tap they come un-flipped.
-        let mask = CGEventMask(1 << CGEventType.scrollWheel.rawValue)
+        // Gesture events (29) come with every trackpad / Magic Mouse touch, never with a wheel.
+        let mask = CGEventMask(1 << CGEventType.scrollWheel.rawValue) | CGEventMask(1 << 29)
         guard let tap = CGEvent.tapCreate(
             tap: .cgAnnotatedSessionEventTap, place: .tailAppendEventTap, options: .defaultTap,
             eventsOfInterest: mask,
@@ -54,6 +58,9 @@ final class Scroll: NSObject {
         CFRunLoopAddSource(CFRunLoopGetMain(), CFMachPortCreateRunLoopSource(nil, tap, 0), .commonModes)
         CGEvent.tapEnable(tap: tap, enable: true)
         defaults.set(Date(), forKey: "scroll.tapStarted")   // for `defaults read com.okan.desk`
+        defaults.set(AXIsProcessTrusted(), forKey: "scroll.axTrusted")
+        defaults.set(CGPreflightListenEventAccess(), forKey: "scroll.listenAccess")
+        defaults.set(CGPreflightPostEventAccess(), forKey: "scroll.postAccess")
         return true
     }
 
@@ -63,19 +70,42 @@ final class Scroll: NSObject {
             if let tap { CGEvent.tapEnable(tap: tap, enable: true) }
             return pass
         }
+        if type.rawValue == 29 { lastTouch = ProcessInfo.processInfo.systemUptime; return pass }
+        seen += 1
+        if type == .scrollWheel, seen % 5 == 1 {
+            defaults.set("seen=\(seen) continuous=\(event.getIntegerValueField(.scrollWheelEventIsContinuous)) " +
+                         "from=\(event.getIntegerValueField(.eventSourceUnixProcessID)) " +
+                         "line=\(event.getIntegerValueField(.scrollWheelEventDeltaAxis1)) " +
+                         "pt=\(event.getDoubleValueField(.scrollWheelEventPointDeltaAxis1)) " +
+                         "phase=\(event.getIntegerValueField(.scrollWheelEventScrollPhase))/\(event.getIntegerValueField(.scrollWheelEventMomentumPhase))",
+                         forKey: "scroll.last")
+        }
         guard type == .scrollWheel,
               event.getIntegerValueField(.eventSourceUserData) != marker,
-              event.getIntegerValueField(.scrollWheelEventIsContinuous) == 0,
               smooth || reverse
         else { return pass }
 
         let sign = reverse ? -1.0 : 1.0
-        if !smooth {
-            for f: CGEventField in [.scrollWheelEventDeltaAxis1, .scrollWheelEventDeltaAxis2,
-                                    .scrollWheelEventPointDeltaAxis1, .scrollWheelEventPointDeltaAxis2] {
+        // A continuous scroll is a trackpad's or a Magic Mouse's while fingers are on it (left alone),
+        // otherwise a wheel that Logi Options+ already smooths: that one only gets reversed.
+        let continuous = event.getIntegerValueField(.scrollWheelEventIsContinuous) != 0
+        if continuous {
+            // Decided when a scroll starts and kept for its changes and its momentum (fingers are
+            // already off the trackpad by then).
+            let phase = event.getIntegerValueField(.scrollWheelEventScrollPhase)
+            let momentum = event.getIntegerValueField(.scrollWheelEventMomentumPhase)
+            if phase == 1 || (phase == 0 && momentum == 0) {
+                fromTouch = ProcessInfo.processInfo.systemUptime - lastTouch < 0.3
+            }
+            if fromTouch { return pass }
+        }
+        if continuous || !smooth {
+            guard reverse else { return pass }
+            for f: CGEventField in [.scrollWheelEventDeltaAxis1, .scrollWheelEventDeltaAxis2] {
                 event.setIntegerValueField(f, value: -event.getIntegerValueField(f))
             }
-            for f: CGEventField in [.scrollWheelEventFixedPtDeltaAxis1, .scrollWheelEventFixedPtDeltaAxis2] {
+            for f: CGEventField in [.scrollWheelEventPointDeltaAxis1, .scrollWheelEventPointDeltaAxis2,
+                                    .scrollWheelEventFixedPtDeltaAxis1, .scrollWheelEventFixedPtDeltaAxis2] {
                 event.setDoubleValueField(f, value: -event.getDoubleValueField(f))
             }
             return pass
