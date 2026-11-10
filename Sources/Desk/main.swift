@@ -17,6 +17,12 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         Mic.shared.onChange = { [weak self] _ in self?.drawIcon() }
         drawIcon()
 
+        // The login item points at the app's path when it was turned on: re-point it at this copy.
+        if SMAppService.mainApp.status == .enabled {
+            try? SMAppService.mainApp.unregister()
+            try? SMAppService.mainApp.register()
+        }
+
         Clipboard.shared.start()
         MaccyImport.run()
         HotKeys.shared.register(key: kVK_ANSI_V, mods: cmdKey | shiftKey) { ClipPanel.shared.toggle() }
