@@ -3,8 +3,9 @@ import Cocoa
 /// Mouse wheel only (a trackpad or Magic Mouse sends continuous events and is left alone):
 /// reverses the direction and turns each notch into a short eased glide, like Mos.
 /// Needs Accessibility: the event tap swallows the wheel's own event and posts pixel steps instead.
-final class Scroll {
+final class Scroll: NSObject {
     static let shared = Scroll()
+    private override init() { super.init() }
 
     private let defaults = UserDefaults.standard
     var smooth: Bool {
@@ -21,11 +22,16 @@ final class Scroll {
     private var duration: Double { defaults.object(forKey: "scroll.duration") as? Double ?? 3.9 }
 
     private var tap: CFMachPort?
-    private var restY = 0.0, restX = 0.0
-    private var flags: CGEventFlags = []
-    private var timer: Timer?
+    /// Where the glide is headed and how far it has got (px), Mos-style.
+    private var target = (y: 0.0, x: 0.0), done = (y: 0.0, x: 0.0)
+    /// The wheel event a glide started from: each frame is a copy of it with new deltas,
+    /// sent straight to the app it was meant for (so the glide doesn't follow the pointer elsewhere).
+    private var template: CGEvent?
+    private var pid: pid_t = 0
+    private var link: CADisplayLink?
     /// Marks the events we post, so the tap lets them through.
     private let marker: Int64 = 0x4445_534B
+    private let deadZone = 1.0
 
     var running: Bool { tap != nil }
 
@@ -72,49 +78,61 @@ final class Scroll {
             return pass
         }
 
-        let y = Double(event.getIntegerValueField(.scrollWheelEventDeltaAxis1))
-        let x = Double(event.getIntegerValueField(.scrollWheelEventDeltaAxis2))
-        // A notch is `step` px; macOS already grows the line count on a fast spin, `speed` scales it.
-        let px = step * speed / 2
-        // Turning the other way drops what's left of the glide.
-        if y != 0, restY != 0, (y * sign > 0) != (restY > 0) { restY = 0 }
-        if x != 0, restX != 0, (x * sign > 0) != (restX > 0) { restX = 0 }
-        restY += y * sign * px
-        restX += x * sign * px
-        flags = event.flags
-        glide()
+        // Mos's math: the wheel's pixel delta (macOS already speeds it up on a fast spin), at least
+        // `step`, times `speed`, added to where the glide is headed.
+        let y = usable(event, .scrollWheelEventPointDeltaAxis1, .scrollWheelEventFixedPtDeltaAxis1, .scrollWheelEventDeltaAxis1)
+        let x = usable(event, .scrollWheelEventPointDeltaAxis2, .scrollWheelEventFixedPtDeltaAxis2, .scrollWheelEventDeltaAxis2)
+        let fresh = link == nil
+        if fresh {
+            target = (0, 0); done = (0, 0)
+        }
+        // Turning the wheel the other way drops what's left of the glide on that axis.
+        if y != 0, (y * sign > 0) != (target.y - done.y > 0), target.y != done.y { target.y = done.y }
+        if x != 0, (x * sign > 0) != (target.x - done.x > 0), target.x != done.x { target.x = done.x }
+        target.y += y * sign * speed
+        target.x += x * sign * speed
+        template = event.copy()
+        pid = pid_t(event.getIntegerValueField(.eventTargetUnixProcessID))
+        if fresh { startLink() }
         return nil
     }
 
-    private func glide() {
-        guard timer == nil else { return }
-        let t = Timer(timeInterval: 1.0 / 120, repeats: true) { [weak self] _ in self?.frame() }
-        RunLoop.main.add(t, forMode: .common)
-        timer = t
+    private func usable(_ e: CGEvent, _ pt: CGEventField, _ fixed: CGEventField, _ line: CGEventField) -> Double {
+        var v = e.getDoubleValueField(pt)
+        if v == 0 { v = e.getDoubleValueField(fixed) }
+        if v == 0 { v = Double(e.getIntegerValueField(line)) }
+        guard v != 0 else { return 0 }
+        return v > 0 ? max(v, step) : -max(-v, step)
     }
 
-    private func frame() {
-        // Each frame covers a share of what's left: a longer duration, a longer tail.
-        let share = min(0.5, 1.0 / (duration * 3))
-        let dy = take(&restY, share), dx = take(&restX, share)
-        if dy == 0 && dx == 0 {
-            timer?.invalidate(); timer = nil
-            return
+    private func startLink() {
+        let screen = NSScreen.screens.first { NSMouseInRect(NSEvent.mouseLocation, $0.frame, false) } ?? NSScreen.main
+        guard let l = screen?.displayLink(target: self, selector: #selector(frame)) else { return }
+        l.add(to: .main, forMode: .common)
+        link = l
+    }
+
+    private func stopLink() {
+        link?.invalidate(); link = nil
+        target = (0, 0); done = (0, 0)
+    }
+
+    /// One display refresh: cover `trans` of what's left (Mos: 1 - sqrt(duration / 5.2)).
+    @objc private func frame() {
+        let trans = max(0.02, 1 - (duration / 5.2).squareRoot())
+        let step = (y: (target.y - done.y) * trans, x: (target.x - done.x) * trans)
+        done.y += step.y; done.x += step.x
+        if max(abs(step.y), abs(step.x)) > deadZone / 4, let e = template?.copy() {
+            e.setIntegerValueField(.scrollWheelEventDeltaAxis1, value: 0)
+            e.setIntegerValueField(.scrollWheelEventDeltaAxis2, value: 0)
+            e.setDoubleValueField(.scrollWheelEventFixedPtDeltaAxis1, value: step.y)
+            e.setDoubleValueField(.scrollWheelEventFixedPtDeltaAxis2, value: step.x)
+            e.setDoubleValueField(.scrollWheelEventPointDeltaAxis1, value: step.y)
+            e.setDoubleValueField(.scrollWheelEventPointDeltaAxis2, value: step.x)
+            e.setIntegerValueField(.scrollWheelEventIsContinuous, value: 1)
+            e.setIntegerValueField(.eventSourceUserData, value: marker)
+            if pid > 0 { e.postToPid(pid) } else { e.post(tap: .cgSessionEventTap) }
         }
-        guard let e = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 2,
-                              wheel1: dy, wheel2: dx, wheel3: 0) else { return }
-        e.setIntegerValueField(.eventSourceUserData, value: marker)
-        e.setIntegerValueField(.scrollWheelEventIsContinuous, value: 1)
-        e.flags = flags
-        e.post(tap: .cgSessionEventTap)
-    }
-
-    /// Whole pixels to move now (at least one while any is left), taken out of `rest`.
-    private func take(_ rest: inout Double, _ share: Double) -> Int32 {
-        guard abs(rest) >= 1 else { rest = 0; return 0 }
-        var n = (rest * share).rounded(.towardZero)
-        if n == 0 { n = rest > 0 ? 1 : -1 }
-        rest -= n
-        return Int32(n)
+        if max(abs(target.y - done.y), abs(target.x - done.x)) <= deadZone { stopLink() }
     }
 }
