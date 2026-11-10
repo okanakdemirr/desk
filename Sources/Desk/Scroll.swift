@@ -72,18 +72,14 @@ final class Scroll: NSObject {
         }
         if type.rawValue == 29 { lastTouch = ProcessInfo.processInfo.systemUptime; return pass }
         seen += 1
-        if type == .scrollWheel, seen % 5 == 1 {
-            defaults.set("seen=\(seen) continuous=\(event.getIntegerValueField(.scrollWheelEventIsContinuous)) " +
-                         "from=\(event.getIntegerValueField(.eventSourceUnixProcessID)) " +
-                         "line=\(event.getIntegerValueField(.scrollWheelEventDeltaAxis1)) " +
-                         "pt=\(event.getDoubleValueField(.scrollWheelEventPointDeltaAxis1)) " +
-                         "phase=\(event.getIntegerValueField(.scrollWheelEventScrollPhase))/\(event.getIntegerValueField(.scrollWheelEventMomentumPhase))",
-                         forKey: "scroll.last")
-        }
         guard type == .scrollWheel,
               event.getIntegerValueField(.eventSourceUserData) != marker,
               smooth || reverse
         else { return pass }
+
+        // Logi Options+ owns a Logitech mouse's wheel when it runs (its own direction and smoothing):
+        // its events pass untouched, so the two never flip the same scroll twice.
+        if Scroll.optionsPlus(pid_t(event.getIntegerValueField(.eventSourceUnixProcessID))) { return pass }
 
         let sign = reverse ? -1.0 : 1.0
         // A continuous scroll is a trackpad's or a Magic Mouse's while fingers are on it (left alone),
@@ -128,6 +124,21 @@ final class Scroll: NSObject {
         pid = pid_t(event.getIntegerValueField(.eventTargetUnixProcessID))
         if fresh { startLink() }
         return nil
+    }
+
+    /// Is this pid Logi Options+'s agent (cached: checked once per new pid).
+    private static var optionsPid: pid_t = -1
+    static func optionsPlus(_ pid: pid_t) -> Bool {
+        guard pid > 0 else { return false }
+        if pid == optionsPid { return true }
+        let path = NSRunningApplication(processIdentifier: pid)?.executableURL?.path ?? ""
+        if path.contains("logioptionsplus") { optionsPid = pid; return true }
+        return false
+    }
+
+    /// Logi Options+ is running: the mouse's scrolling is set there, not here.
+    static var optionsPlusRunning: Bool {
+        NSWorkspace.shared.runningApplications.contains { ($0.executableURL?.path ?? "").contains("logioptionsplus_agent") }
     }
 
     private func usable(_ e: CGEvent, _ pt: CGEventField, _ fixed: CGEventField, _ line: CGEventField) -> Double {

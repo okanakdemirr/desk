@@ -58,6 +58,11 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         add("Clipboard History", #selector(history), key: "v", mods: [.command, .shift])
         add(Mic.shared.muted ? "Unmute Microphone" : "Mute Microphone", #selector(mute), key: "w", mods: [.command, .shift])
         menu.addItem(.separator())
+        if Scroll.optionsPlusRunning {
+            let i = NSMenuItem(title: "Logitech mouse scrolling: set in Logi Options+", action: nil, keyEquivalent: "")
+            i.isEnabled = false
+            menu.addItem(i)
+        }
         add("Smooth Scrolling", #selector(smooth), on: Scroll.shared.smooth)
         add("Reverse Scrolling", #selector(reverse), on: Scroll.shared.reverse)
         if !Scroll.shared.running {
