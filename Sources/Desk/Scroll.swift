@@ -39,9 +39,11 @@ final class Scroll: NSObject {
     @discardableResult
     func start() -> Bool {
         if tap != nil { return true }
+        // Where Mos listens: after macOS has applied "natural scrolling" to the deltas, so reversing
+        // them gives the classic (Windows) direction. At the plain session tap they come un-flipped.
         let mask = CGEventMask(1 << CGEventType.scrollWheel.rawValue)
         guard let tap = CGEvent.tapCreate(
-            tap: .cgSessionEventTap, place: .headInsertEventTap, options: .defaultTap,
+            tap: .cgAnnotatedSessionEventTap, place: .tailAppendEventTap, options: .defaultTap,
             eventsOfInterest: mask,
             callback: { _, type, event, info in
                 Unmanaged<Scroll>.fromOpaque(info!).takeUnretainedValue().handle(type, event)
@@ -51,6 +53,7 @@ final class Scroll: NSObject {
         self.tap = tap
         CFRunLoopAddSource(CFRunLoopGetMain(), CFMachPortCreateRunLoopSource(nil, tap, 0), .commonModes)
         CGEvent.tapEnable(tap: tap, enable: true)
+        defaults.set(Date(), forKey: "scroll.tapStarted")   // for `defaults read com.okan.desk`
         return true
     }
 
