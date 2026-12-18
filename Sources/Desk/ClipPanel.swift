@@ -3,10 +3,13 @@ import SwiftUI
 
 /// ⌘⇧V: the history in a floating panel. Type to search; ↑↓ to move; ↩ copies (it doesn't paste);
 /// ⌘1–9 copy a recent one, ⌘<letter> a pinned one; ⌥P pins/unpins; ⌥⌫ deletes; esc closes.
+/// Moving the mouse over a row selects it; resting there shows the whole clip beside the panel (ClipPreview).
 final class ClipPanel: NSObject, NSWindowDelegate {
     static let shared = ClipPanel()
     private var panel: KeyPanel?
     private let model = ClipModel()
+    private let preview = ClipPreview()
+    private var still = NSPoint.zero   // where the mouse was at the last key (or opening)
     private var monitor: Any?
     private var previous: NSRunningApplication?
 
@@ -18,6 +21,7 @@ final class ClipPanel: NSObject, NSWindowDelegate {
     private func show() {
         previous = NSWorkspace.shared.frontmostApplication
         model.reset()
+        still = NSEvent.mouseLocation
         let panel = self.panel ?? make()
         self.panel = panel
         // Centered near the top of the screen the mouse is on.
@@ -26,12 +30,16 @@ final class ClipPanel: NSObject, NSWindowDelegate {
         panel.setFrame(NSRect(x: f.midX - 260, y: f.maxY - 560 - f.height * 0.08, width: 520, height: 560), display: true)
         NSApp.activate(ignoringOtherApps: true)
         panel.makeKeyAndOrderFront(nil)
-        monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] e in self?.key(e) ?? e }
+        monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] e in
+            guard let self else { return e }
+            return self.key(e)   // nil = handled; `?? e` here would let it through to the search field
+        }
     }
 
     func close(back: Bool = true) {
         if let monitor { NSEvent.removeMonitor(monitor) }
         monitor = nil
+        preview.hide()
         panel?.orderOut(nil)
         if back { previous?.activate() }
     }
@@ -48,7 +56,8 @@ final class ClipPanel: NSObject, NSWindowDelegate {
         p.standardWindowButton(.miniaturizeButton)?.isHidden = true
         p.standardWindowButton(.zoomButton)?.isHidden = true
         p.delegate = self
-        p.contentView = NSHostingView(rootView: ClipList(model: model, pick: { [weak self] c in self?.pick(c) }))
+        p.contentView = NSHostingView(rootView: ClipList(model: model, pick: { [weak self] c in self?.pick(c) },
+                                                           hover: { [weak self] c, on in self?.hover(c, on) }))
         return p
     }
 
@@ -59,8 +68,20 @@ final class ClipPanel: NSObject, NSWindowDelegate {
         close()
     }
 
+    private func hover(_ c: Clip, _ on: Bool) {
+        guard on else { preview.leave(c); return }
+        // Rows moving under a still mouse (opening, typing, pinning) are not a hover.
+        guard let panel, panel.isVisible, NSEvent.mouseLocation != still else { return }
+        still = NSPoint(x: -1e6, y: -1e6)
+        model.point(at: c)
+        preview.enter(c, beside: panel)
+    }
+
     private func key(_ e: NSEvent) -> NSEvent? {
-        let mods = e.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        still = NSEvent.mouseLocation
+        preview.hide()   // the list is about to change or move; the next mouse move brings it back
+        // Only the real modifiers: Caps Lock, fn or a software keyboard's extra flags must not matter.
+        let mods = e.modifierFlags.intersection([.command, .option, .control, .shift])
         let chars = e.charactersIgnoringModifiers?.lowercased() ?? ""
         switch e.keyCode {
         case 53: close(); return nil                                   // esc
@@ -70,8 +91,14 @@ final class ClipPanel: NSObject, NSWindowDelegate {
         default: break
         }
         if mods == .option {
-            if e.keyCode == 35, let c = model.current { Clipboard.shared.togglePin(c); model.follow(c); return nil }  // ⌥P
-            if e.keyCode == 51, let c = model.current { Clipboard.shared.delete(c); return nil }                       // ⌥⌫
+            if e.keyCode == 35 || chars == "p" {                       // ⌥P
+                if let c = model.current { Clipboard.shared.togglePin(c); model.follow(c) }
+                return nil
+            }
+            if e.keyCode == 51 {                                       // ⌥⌫
+                if let c = model.current { Clipboard.shared.delete(c) }
+                return nil
+            }
         }
         if mods == .command {
             if let n = Int(chars), (1...9).contains(n) {
@@ -105,24 +132,35 @@ final class ClipModel: ObservableObject {
 
     func reset() {
         query = ""
+        byMouse = false
         selected = Clipboard.shared.clips.first { $0.pin == nil }?.id ?? Clipboard.shared.clips.first?.id
         focus += 1
     }
 
+    /// The mouse is on a row: the keys act on it, without scrolling the list under the mouse.
+    private(set) var byMouse = false
+    func point(at c: Clip) {
+        guard selected != c.id else { return }
+        byMouse = true
+        selected = c.id
+    }
+
     func move(_ by: Int) {
+        byMouse = false
         let list = shown
         guard !list.isEmpty else { return }
         let i = list.firstIndex { $0.id == current?.id } ?? 0
         selected = list[max(0, min(list.count - 1, i + by))].id
     }
 
-    func follow(_ c: Clip) { selected = c.id }
+    func follow(_ c: Clip) { byMouse = false; selected = c.id }
 }
 
 struct ClipList: View {
     @ObservedObject var model: ClipModel
     @ObservedObject var store = Clipboard.shared
     var pick: (Clip) -> Void
+    var hover: (Clip, Bool) -> Void
     @FocusState private var searching: Bool
 
     var body: some View {
@@ -143,6 +181,9 @@ struct ClipList: View {
                             row(c, number: recent.firstIndex(of: c).map { $0 + 1 })
                                 .id(c.id)
                                 .onTapGesture { pick(c) }
+                                .onContinuousHover { phase in
+                                    if case .active = phase { hover(c, true) } else { hover(c, false) }
+                                }
                         }
                         if shown.isEmpty {
                             Text(model.query.isEmpty ? "Nothing copied yet" : "No match")
@@ -151,7 +192,7 @@ struct ClipList: View {
                     }
                     .padding(6)
                 }
-                .onChange(of: model.selected) { _, id in if let id { proxy.scrollTo(id) } }
+                .onChange(of: model.selected) { _, id in if let id, !model.byMouse { proxy.scrollTo(id) } }
             }
             Divider()
             HStack(spacing: 14) {
@@ -163,6 +204,8 @@ struct ClipList: View {
             .padding(.horizontal, 14).padding(.vertical, 8)
         }
         .background(.regularMaterial)
+        // The panel's hidden title bar would otherwise leave an empty strip above the search field.
+        .ignoresSafeArea(.container, edges: .top)
         .onAppear { searching = true }
         .onChange(of: model.focus) { _, _ in searching = true }
     }
@@ -192,6 +235,5 @@ struct ClipList: View {
         .padding(.horizontal, 8).padding(.vertical, 6)
         .background(RoundedRectangle(cornerRadius: 6).fill(on ? Color.accentColor.opacity(0.25) : Color.clear))
         .contentShape(Rectangle())
-        .help(store.preview(c).map { String($0.prefix(1500)) } ?? c.title)
     }
 }
